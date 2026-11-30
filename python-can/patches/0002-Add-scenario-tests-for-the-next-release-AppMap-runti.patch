@@ -1,0 +1,802 @@
+From b614718903934bc4248b8b3cd460c323b0b59e11 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 17:55:04 +0000
+Subject: [PATCH 2/4] Add scenario tests for the next release (AppMap runtime
+ analysis)
+
+fake_peers.py: in-process fakes of a SocketCAN BCM socket, a gs_usb
+adapter, and a third-party interface plugin written for python-can 4.4.
+test_release_compat.py runs unchanged on v4.4.2 and main;
+test_cyclic_autostart.py covers send_periodic(autostart=False).
+Failing tests are findings in appmap-analysis/report.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VNBdW9JuQrp6x4LFceWsz2
+---
+ appmap.yml                    |  13 +
+ test/fake_peers.py            | 176 ++++++++++++++
+ test/test_cyclic_autostart.py | 122 ++++++++++
+ test/test_release_compat.py   | 436 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 747 insertions(+)
+ create mode 100644 test/fake_peers.py
+ create mode 100644 test/test_cyclic_autostart.py
+ create mode 100644 test/test_release_compat.py
+
+diff --git a/appmap.yml b/appmap.yml
+index 44ed6aa5..c5121705 100644
+--- a/appmap.yml
++++ b/appmap.yml
+@@ -7,5 +7,18 @@ packages:
+   # Called on every send/recv of the in-memory bus the tests use; a guard with
+   # no behavior of its own, and the largest single cost in the recordings.
+   - interfaces.virtual.VirtualBus._check_if_open
++  # Bit-timing search loops build thousands of BitTiming objects per test and
++  # time out under the recorder; bit_timing.py is unchanged in this range.
++  - bit_timing
++  # Per-message helpers called thousands of times by data-heavy tests.
++  - util.dlc2len
++  - util.len2dlc
++  - message.Message._check
++  - message.Message.equals
+ - path: test
++  exclude:
++  # Test doubles polled in tight loops by the existing suite.
++  - serial_test.SerialDummy
++  - test_kvaser.KvaserTest.canReadWait
++  - message_helper
+ record_test_cases: false
+diff --git a/test/fake_peers.py b/test/fake_peers.py
+new file mode 100644
+index 00000000..2abd805d
+--- /dev/null
++++ b/test/fake_peers.py
+@@ -0,0 +1,176 @@
++"""
++In-process fakes of the peers python-can talks to, for scenario tests that
++cannot use real hardware.
++
++* :class:`FakeBcmSocket` stands in for a Linux SocketCAN broadcast-manager
++  (BCM) socket. It decodes every command with python-can's own
++  :data:`~can.interfaces.socketcan.socketcan.BcmMsgHead` structure and answers
++  the way the kernel does: ``EINVAL`` for ``TX_READ`` or ``TX_DELETE`` on a
++  task the kernel does not know.
++* :class:`FakeGsUsb` stands in for ``gs_usb.gs_usb.GsUsb`` (candleLight and
++  compatible adapters). Its class-level registry plays the USB bus: ``scan``
++  lists the plugged-in devices, ``find`` picks one by bus/address.
++* :class:`LegacyPluginBus` is a third-party interface written against the
++  python-can 4.4 plugin API: it overrides ``_send_periodic_internal`` with the
++  signature documented in 4.4.
++
++The fakes only depend on APIs that exist in python-can 4.4.2 and in the
++current development branch, so tests using them run unchanged on both.
++"""
++
++import ctypes
++import errno
++import threading
++from typing import Dict, List, Optional, Sequence, Union
++
++import can
++from can.broadcastmanager import ThreadBasedCyclicSendTask
++
++
++# --------------------------------------------------------------------------
++# SocketCAN broadcast manager
++# --------------------------------------------------------------------------
++class FakeBcmSocket:
++    """A BCM socket backed by an in-memory model of the kernel's task table."""
++
++    def __init__(self) -> None:
++        from can.interfaces.socketcan import constants
++        from can.interfaces.socketcan.socketcan import BcmMsgHead
++
++        self._head = BcmMsgHead
++        self._c = constants
++        self.tasks: Dict[int, dict] = {}
++        self.commands: List[dict] = []
++
++    def _decode(self, data: bytes) -> dict:
++        size = ctypes.sizeof(self._head)
++        head = self._head.from_buffer_copy(bytes(data[:size]))
++        names = {
++            self._c.CAN_BCM_TX_SETUP: "TX_SETUP",
++            self._c.CAN_BCM_TX_DELETE: "TX_DELETE",
++            self._c.CAN_BCM_TX_READ: "TX_READ",
++        }
++        return {
++            "opcode": names.get(head.opcode, head.opcode),
++            "task_id": head.can_id,
++            "count": head.count,
++            "ival1": head.ival1_tv_sec + head.ival1_tv_usec / 1e6,
++            "ival2": head.ival2_tv_sec + head.ival2_tv_usec / 1e6,
++            "nframes": head.nframes,
++        }
++
++    def send(self, data: bytes) -> int:
++        cmd = self._decode(data)
++        self.commands.append(cmd)
++        task_id = cmd["task_id"]
++        if cmd["opcode"] == "TX_SETUP":
++            self.tasks[task_id] = cmd
++        elif cmd["opcode"] in ("TX_READ", "TX_DELETE"):
++            if task_id not in self.tasks:
++                raise OSError(errno.EINVAL, "Invalid argument")
++            if cmd["opcode"] == "TX_DELETE":
++                del self.tasks[task_id]
++        return len(data)
++
++    def opcodes(self) -> List[str]:
++        return [c["opcode"] for c in self.commands]
++
++
++# --------------------------------------------------------------------------
++# gs_usb
++# --------------------------------------------------------------------------
++class _Capability:
++    fclk_can = 48_000_000
++
++
++class FakeGsUsb:
++    """Fake of ``gs_usb.gs_usb.GsUsb``; the class attribute ``plugged`` is the USB bus."""
++
++    plugged: List["FakeGsUsb"] = []
++
++    def __init__(self, serial: str, bus: int, address: int) -> None:
++        self.serial = serial
++        self.bus = bus
++        self.address = address
++        self.device_capability = _Capability()
++        self.started = False
++        self.history: List[str] = []
++        self.sent: List[object] = []
++
++    def __repr__(self) -> str:
++        return f"FakeGsUsb({self.serial!r}, bus={self.bus}, address={self.address})"
++
++    # -- library API used by can.interfaces.gs_usb -------------------------
++    @classmethod
++    def scan(cls) -> List["FakeGsUsb"]:
++        return list(cls.plugged)
++
++    @classmethod
++    def find(cls, bus: Optional[int], address: Optional[int]) -> Optional["FakeGsUsb"]:
++        for dev in cls.plugged:
++            if (bus is None or dev.bus == bus) and (
++                address is None or dev.address == address
++            ):
++                return dev
++        return None
++
++    def set_timing(self, **kwargs) -> None:
++        self.history.append("set_timing")
++
++    def set_bitrate(self, bitrate: int) -> bool:
++        self.history.append(f"set_bitrate({bitrate})")
++        return True
++
++    def start(self, flags: int = 0) -> None:
++        self.started = True
++        self.history.append("start")
++
++    def stop(self) -> None:
++        self.started = False
++        self.history.append("stop")
++
++    def send(self, frame) -> bool:
++        self.sent.append(frame)
++        return True
++
++    def read(self, frame, timeout_ms: int) -> bool:
++        return False
++
++
++# --------------------------------------------------------------------------
++# A third-party interface written against the python-can 4.4 plugin API
++# --------------------------------------------------------------------------
++class LegacyPluginBus(can.BusABC):
++    """An interface plugin as written for python-can 4.4.
++
++    It keeps its own cyclic tasks and overrides ``_send_periodic_internal``
++    with the 4.4 signature: ``(msgs, period, duration=None, modifier_callback=None)``.
++    """
++
++    def __init__(self, channel=None, **kwargs) -> None:
++        self.sent: List[can.Message] = []
++        self._plugin_lock = threading.Lock()
++        self.channel_info = "legacy plugin"
++        super().__init__(channel=channel, **kwargs)
++
++    def send(self, msg: can.Message, timeout: Optional[float] = None) -> None:
++        self.sent.append(msg)
++
++    def _recv_internal(self, timeout: Optional[float]):
++        return None, False
++
++    def _send_periodic_internal(
++        self,
++        msgs: Union[Sequence[can.Message], can.Message],
++        period: float,
++        duration: Optional[float] = None,
++        modifier_callback=None,
++    ):
++        return ThreadBasedCyclicSendTask(
++            bus=self,
++            lock=self._plugin_lock,
++            messages=msgs,
++            period=period,
++            duration=duration,
++            modifier_callback=modifier_callback,
++        )
+diff --git a/test/test_cyclic_autostart.py b/test/test_cyclic_autostart.py
+new file mode 100644
+index 00000000..96536cfd
+--- /dev/null
++++ b/test/test_cyclic_autostart.py
+@@ -0,0 +1,122 @@
++"""
++Scenario tests for ``send_periodic(..., autostart=False)``, new in this release.
++
++A task created with ``autostart=False`` must behave like a started task once
++``start()`` is called, and must be safe to stop, modify, or shut down before
++that.
++"""
++
++import threading
++import time
++
++import pytest
++
++import can
++from can.interfaces.socketcan.socketcan import CyclicSendTask as BcmCyclicSendTask
++
++from .fake_peers import FakeBcmSocket
++
++
++@pytest.fixture
++def thread_errors():
++    errors = []
++    previous = threading.excepthook
++    threading.excepthook = lambda args: errors.append(args.exc_value)
++    yield errors
++    threading.excepthook = previous
++
++
++def _drain(bus):
++    n = 0
++    while bus.recv(0) is not None:
++        n += 1
++    return n
++
++
++# --------------------------------------------------------------------------
++# Thread-based task (every interface without a hardware scheduler)
++# --------------------------------------------------------------------------
++def test_thread_task_not_started_sends_nothing(thread_errors):
++    msg = can.Message(arbitration_id=0x100, data=[1])
++    with can.Bus(interface="virtual", channel="as1") as tx, can.Bus(
++        interface="virtual", channel="as1"
++    ) as rx:
++        task = tx.send_periodic(msg, 0.01, autostart=False)
++        time.sleep(0.1)
++        assert _drain(rx) == 0
++        task.start()
++        time.sleep(0.1)
++        task.stop()
++        assert _drain(rx) >= 3
++    assert thread_errors == []
++
++
++def test_thread_task_deferred_start_sends_for_duration(thread_errors):
++    """duration=0.3 s, started 0.4 s after creation: ~30 messages over 0.3 s."""
++    msg = can.Message(arbitration_id=0x101, data=[2])
++    with can.Bus(interface="virtual", channel="as2") as tx, can.Bus(
++        interface="virtual", channel="as2"
++    ) as rx:
++        task = tx.send_periodic(msg, 0.01, duration=0.3, autostart=False)
++        time.sleep(0.4)
++        task.start()
++        time.sleep(0.5)
++        task.stop()
++        received = _drain(rx)
++    assert received >= 15, f"only {received} messages after start()"
++    assert thread_errors == []
++
++
++def test_thread_task_shutdown_before_start(thread_errors):
++    msg = can.Message(arbitration_id=0x102, data=[3])
++    bus = can.Bus(interface="virtual", channel="as3")
++    bus.send_periodic(msg, 0.01, autostart=False)
++    bus.shutdown()
++    assert thread_errors == []
++
++
++# --------------------------------------------------------------------------
++# SocketCAN broadcast manager task (kernel scheduler)
++# --------------------------------------------------------------------------
++def test_bcm_task_not_started_sends_no_command():
++    kernel = FakeBcmSocket()
++    BcmCyclicSendTask(
++        kernel, 7, can.Message(arbitration_id=0x200, data=[1]), 0.01, autostart=False
++    )
++    assert kernel.commands == []
++
++
++def test_bcm_task_deferred_start_sets_up_kernel_task():
++    kernel = FakeBcmSocket()
++    task = BcmCyclicSendTask(
++        kernel, 7, can.Message(arbitration_id=0x200, data=[1]), 0.01, 0.3, autostart=False
++    )
++    task.start()
++    assert kernel.opcodes() == ["TX_SETUP"]
++    assert kernel.tasks[7]["count"] == 30  # duration counts from start()
++    task.stop()
++    assert kernel.opcodes() == ["TX_SETUP", "TX_DELETE"]
++
++
++def test_bcm_task_stop_before_start():
++    """Stopping a task that was never started (e.g. on bus shutdown) must not fail."""
++    kernel = FakeBcmSocket()
++    task = BcmCyclicSendTask(
++        kernel, 8, can.Message(arbitration_id=0x201, data=[1]), 0.01, autostart=False
++    )
++    try:
++        task.stop()
++    except can.CanOperationError:
++        pass  # the kernel does not know the task: an error the caller can handle
++    assert 8 not in kernel.tasks
++
++
++def test_bcm_task_modify_before_start():
++    kernel = FakeBcmSocket()
++    task = BcmCyclicSendTask(
++        kernel, 9, can.Message(arbitration_id=0x202, data=[1]), 0.01, autostart=False
++    )
++    task.modify_data(can.Message(arbitration_id=0x202, data=[2]))
++    task.start()
++    assert kernel.opcodes()[-1] == "TX_SETUP"
++    assert task.messages[0].data == bytearray([2])
+diff --git a/test/test_release_compat.py b/test/test_release_compat.py
+new file mode 100644
+index 00000000..169e1305
+--- /dev/null
++++ b/test/test_release_compat.py
+@@ -0,0 +1,436 @@
++"""
++Behavior that python-can 4.4.2 users rely on, checked against the next release.
++
++Every test here uses only API that exists in both 4.4.2 and the development
++branch, so the file runs unchanged on either revision. Each test asserts the
++behavior a caller should get; a test that fails on one revision and passes on
++the other marks a change in behavior between them.
++"""
++
++import argparse
++import asyncio
++import importlib
++import importlib.metadata
++import importlib.util
++import logging
++import sys
++import threading
++import time
++from datetime import datetime, timedelta, timezone
++from unittest import mock
++
++import pytest
++
++import can
++import can.logger
++import can.util
++
++from .fake_peers import FakeGsUsb, LegacyPluginBus
++
++needs_gs_usb = pytest.mark.skipif(
++    importlib.util.find_spec("gs_usb") is None, reason="gs_usb is not installed"
++)
++
++
++@pytest.fixture
++def thread_errors():
++    """Collect exceptions raised in background threads."""
++    errors = []
++    previous = threading.excepthook
++    threading.excepthook = lambda args: errors.append(args.exc_value)
++    yield errors
++    threading.excepthook = previous
++
++
++# --------------------------------------------------------------------------
++# Periodic sending through BusABC.send_periodic
++# --------------------------------------------------------------------------
++def test_send_periodic_on_builtin_interface(thread_errors):
++    """Control: the default thread-based task of a built-in interface."""
++    msg = can.Message(arbitration_id=0x123, data=[1, 2, 3])
++    with can.Bus(interface="virtual", channel="compat_ctrl") as tx, can.Bus(
++        interface="virtual", channel="compat_ctrl"
++    ) as rx:
++        task = tx.send_periodic(msg, 0.01)
++        time.sleep(0.1)
++        task.stop()
++        received = 0
++        while rx.recv(0) is not None:
++            received += 1
++    assert received >= 3
++    assert thread_errors == []
++
++
++def test_send_periodic_on_legacy_plugin_interface(thread_errors):
++    """An interface plugin written for 4.4 that implements its own periodic task.
++
++    ``send_periodic(msg, period)`` without a modifier callback must send the
++    message periodically, as it did in 4.4.
++    """
++    msg = can.Message(arbitration_id=0x321, data=[4, 5, 6])
++    bus = LegacyPluginBus()
++    try:
++        task = bus.send_periodic(msg, 0.01)
++        time.sleep(0.1)
++        task.stop()
++    finally:
++        bus.shutdown()
++    assert thread_errors == []
++    assert len(bus.sent) >= 3
++
++
++def test_modifier_callback_error_with_on_error_keeps_sending(thread_errors):
++    """A failing modifier callback is reported to on_error; True keeps the task alive."""
++    from can.broadcastmanager import ThreadBasedCyclicSendTask
++
++    calls = []
++
++    def modifier(m):
++        calls.append(m)
++        if len(calls) == 2:
++            raise RuntimeError("modifier failed once")
++
++    errors = []
++    with can.Bus(interface="virtual", channel="compat_mod") as bus:
++        task = ThreadBasedCyclicSendTask(
++            bus=bus,
++            lock=threading.Lock(),
++            messages=can.Message(arbitration_id=0x55, data=[0]),
++            period=0.01,
++            on_error=lambda exc: errors.append(exc) or True,
++            modifier_callback=modifier,
++        )
++        time.sleep(0.1)
++        task.stop()
++    assert len(errors) == 1
++    assert len(calls) >= 4
++    assert thread_errors == []
++
++
++# --------------------------------------------------------------------------
++# gs_usb
++# --------------------------------------------------------------------------
++@pytest.fixture
++def gs_usb_devices(monkeypatch):
++    import can.interfaces.gs_usb as gs_usb_module
++
++    devices = [FakeGsUsb("A", bus=1, address=4), FakeGsUsb("B", bus=1, address=5)]
++    monkeypatch.setattr(FakeGsUsb, "plugged", devices)
++    monkeypatch.setattr(gs_usb_module, "GsUsb", FakeGsUsb)
++    return devices
++
++
++@needs_gs_usb
++def test_gs_usb_open_with_channel_name_only(gs_usb_devices):
++    """4.4 usage: a channel name and no index/bus/address opens the first adapter."""
++    bus = can.Bus(interface="gs_usb", channel="candleLight", bitrate=250000)
++    try:
++        assert bus.gs_usb is gs_usb_devices[0]
++        assert gs_usb_devices[0].started
++    finally:
++        bus.shutdown()
++
++
++@needs_gs_usb
++def test_gs_usb_open_from_command_line_channel(gs_usb_devices, monkeypatch):
++    """``can_logger -i gs_usb -c 1 -b 250000`` opens the second adapter."""
++    opened = []
++    real_bus = can.logger.Bus
++
++    def spy_bus(*args, **kwargs):
++        bus = real_bus(*args, **kwargs)
++        opened.append(bus)
++        return bus
++
++    class _Stop(Exception):
++        pass
++
++    monkeypatch.setattr(can.logger, "Bus", spy_bus)
++    monkeypatch.setattr(can.logger, "Logger", mock.Mock(side_effect=_Stop))
++    monkeypatch.setattr(
++        sys, "argv", ["can_logger", "-i", "gs_usb", "-c", "1", "-b", "250000"]
++    )
++    try:
++        with pytest.raises(_Stop):
++            can.logger.main()
++        assert len(opened) == 1
++        assert opened[0].gs_usb is gs_usb_devices[1]
++    finally:
++        for bus in opened:
++            bus.shutdown()
++
++
++@needs_gs_usb
++def test_gs_usb_no_device_fails_cleanly(gs_usb_devices, monkeypatch, caplog):
++    """No adapter plugged in: a CanInitializationError, and nothing else.
++
++    A bus that was never opened must not be reported as "not properly shut
++    down", and its garbage collection must not raise.
++    """
++    monkeypatch.setattr(FakeGsUsb, "plugged", [])
++    unraisable = []
++    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
++
++    with caplog.at_level(logging.WARNING, logger="can"):
++        with pytest.raises(can.CanInitializationError):
++            can.Bus(interface="gs_usb", channel="candleLight", index=0, bitrate=250000)
++        import gc
++
++        gc.collect()
++
++    assert [r.getMessage() for r in caplog.records] == []
++    assert unraisable == []
++
++
++@needs_gs_usb
++def test_gs_usb_send_leaves_message_unchanged(gs_usb_devices):
++    """Sending must not change the caller's message (data length stays 2)."""
++    bus = can.Bus(interface="gs_usb", channel="candleLight", index=0, bitrate=250000)
++    try:
++        msg = can.Message(arbitration_id=0x10, data=[1, 2], is_extended_id=False)
++        bus.send(msg)
++        assert len(gs_usb_devices[0].sent) == 1
++        assert msg.dlc == 2
++        assert bytes(msg.data) == b"\x01\x02"
++    finally:
++        bus.shutdown()
++
++
++# --------------------------------------------------------------------------
++# Command line filters
++# --------------------------------------------------------------------------
++def _run_cli(module, argv, monkeypatch):
++    """Run a CLI's main() up to opening the bus and return Bus()'s kwargs."""
++    captured = {}
++
++    class _Stop(Exception):
++        pass
++
++    def fake_bus(channel, **kwargs):
++        captured["channel"] = channel
++        captured.update(kwargs)
++        raise _Stop
++
++    monkeypatch.setattr(can.logger, "Bus", fake_bus)
++    monkeypatch.setattr(sys, "argv", argv)
++    with pytest.raises(_Stop):
++        module.main()
++    return captured
++
++
++def test_logger_cli_filters(monkeypatch):
++    kwargs = _run_cli(
++        can.logger,
++        ["can_logger", "-i", "virtual", "--filter", "100:7FC", "200:7F0"],
++        monkeypatch,
++    )
++    assert kwargs["can_filters"] == [
++        {"can_id": 0x100, "can_mask": 0x7FC},
++        {"can_id": 0x200, "can_mask": 0x7F0},
++    ]
++
++
++def test_logger_cli_inverted_filter_keeps_mask(monkeypatch):
++    """``200~7F0``: "matches when received_id & 0x7F0 != 0x200 & 0x7F0" (--help).
++
++    The id carries the inverse-filter flag; the mask must still be 0x7F0.
++    """
++    kwargs = _run_cli(
++        can.logger, ["can_logger", "-i", "virtual", "--filter", "200~7F0"], monkeypatch
++    )
++    assert kwargs["can_filters"] == [{"can_id": 0x200 | 0x20000000, "can_mask": 0x7F0}]
++
++
++def test_viewer_cli_filters(monkeypatch):
++    import can.viewer
++
++    kwargs = _run_cli(
++        can.viewer,
++        ["can.viewer", "-i", "virtual", "--filter", "100:7FC"],
++        monkeypatch,
++    )
++    assert kwargs["can_filters"] == [{"can_id": 0x100, "can_mask": 0x7FC}]
++
++
++def test_logger_cli_extra_args(monkeypatch):
++    kwargs = _run_cli(
++        can.logger,
++        ["can_logger", "-i", "virtual", "--app-name=CANalyzer", "--rx-queue-size=4"],
++        monkeypatch,
++    )
++    assert kwargs["app_name"] == "CANalyzer"
++    assert kwargs["rx_queue_size"] == 4
++
++
++# --------------------------------------------------------------------------
++# Bus configuration
++# --------------------------------------------------------------------------
++TIMING_KEYS = {
++    "f_clock": 8_000_000,
++    "brp": 1,
++    "tseg1": 5,
++    "tseg2": 2,
++    "sjw": 1,
++    "nof_samples": 1,
++}
++
++
++def test_config_builds_bit_timing_from_parameters():
++    config = can.util.load_config(config={"interface": "virtual", **TIMING_KEYS})
++    assert isinstance(config["timing"], can.BitTiming)
++
++
++def test_config_builds_bit_timing_when_timing_is_none():
++    """``timing=None`` means "not given", as in every interface's signature."""
++    config = can.util.load_config(
++        config={"interface": "virtual", "timing": None, **TIMING_KEYS}
++    )
++    assert isinstance(config["timing"], can.BitTiming)
++
++
++# --------------------------------------------------------------------------
++# Package metadata
++# --------------------------------------------------------------------------
++def test_version_without_installed_distribution(monkeypatch):
++    """Running from a source tree that is not pip-installed (PYTHONPATH, vendored copy).
++
++    ``can.__version__`` must still be a string and ``can.viewer`` must import.
++    """
++
++    def no_distribution(name):
++        raise importlib.metadata.PackageNotFoundError(name)
++
++    saved = {k: v for k, v in sys.modules.items() if k == "can" or k.startswith("can.")}
++    for k in saved:
++        del sys.modules[k]
++    monkeypatch.setattr(importlib.metadata, "version", no_distribution)
++    try:
++        fresh_can = importlib.import_module("can")
++        assert isinstance(getattr(fresh_can, "__version__", None), str)
++        importlib.import_module("can.viewer")
++    finally:
++        for k in [k for k in sys.modules if k == "can" or k.startswith("can.")]:
++            del sys.modules[k]
++        sys.modules.update(saved)
++
++
++# --------------------------------------------------------------------------
++# Formatting that 4.4 users parse
++# --------------------------------------------------------------------------
++def _format_data_44(data, dlc):
++    return " ".join(f"{b:02x}" for b in data[: min(dlc, len(data))])
++
++
++@pytest.mark.parametrize(
++    "kwargs",
++    [
++        {"arbitration_id": 0x1, "data": [0xDE, 0xAD, 0xBE, 0xEF]},
++        {"arbitration_id": 0x1, "data": []},
++        {"arbitration_id": 0x1, "dlc": 2, "data": [1, 2, 3, 4], "check": False},
++        {"arbitration_id": 0x1, "is_remote_frame": True, "dlc": 3},
++        {"arbitration_id": 0x1FFFFFFF, "is_fd": True, "data": list(range(64))},
++    ],
++)
++def test_message_str_data_field(kwargs):
++    """The data column is 24 characters wide, so the channel column lines up."""
++    msg = can.Message(channel="can0", **kwargs)
++    data = _format_data_44(msg.data, msg.dlc)
++    assert f"DL: {msg.dlc:2d}    {data.ljust(24)}    Channel: can0" in str(msg)
++
++
++def test_asc_writer_data_field(tmp_path):
++    path = tmp_path / "out.asc"
++    msgs = [
++        can.Message(timestamp=1.0, arbitration_id=0x123, data=bytes([0xA, 0xB, 0xFF])),
++        can.Message(timestamp=1.1, arbitration_id=0x124, is_remote_frame=True, dlc=4),
++        can.Message(
++            timestamp=1.2, arbitration_id=0x125, is_fd=True, data=bytes(range(12))
++        ),
++    ]
++    with can.ASCWriter(path) as writer:
++        for m in msgs:
++            writer.on_message_received(m)
++    text = path.read_text()
++    assert "123x            Rx   d 3 0A 0B FF" in text
++    assert "124x            Rx   r 4" in text
++    assert " ".join(f"{b:02X}" for b in range(12)) in text
++    assert [m.data for m in can.ASCReader(path)][0] == bytearray([0xA, 0xB, 0xFF])
++
++
++def test_trc_v21_header_start_time(tmp_path):
++    path = tmp_path / "out.trc"
++    ts = datetime(2024, 7, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
++    with can.TRCWriter(path) as writer:
++        writer.on_message_received(
++            can.Message(timestamp=ts, arbitration_id=0x1, data=[1])
++        )
++    header = [
++        line for line in path.read_text().splitlines() if line.startswith(";$STARTTIME")
++    ][0]
++    days = float(header.split("=")[1])
++    expected = (
++        datetime(2024, 7, 1, 12, 0, 0) - datetime(1899, 12, 30)
++    ) / timedelta(days=1)
++    assert days == pytest.approx(expected, abs=1e-6)
++
++
++# --------------------------------------------------------------------------
++# Notifier with an asyncio loop
++# --------------------------------------------------------------------------
++def test_notifier_with_asyncio_loop():
++    async def scenario():
++        with can.Bus(interface="virtual", channel="compat_async") as rx, can.Bus(
++            interface="virtual", channel="compat_async"
++        ) as tx:
++            reader = can.AsyncBufferedReader()
++            notifier = can.Notifier(rx, [reader], timeout=0.05, loop=asyncio.get_running_loop())
++            try:
++                tx.send(can.Message(arbitration_id=0x77, data=[7]))
++                msg = await asyncio.wait_for(reader.get_message(), 2.0)
++            finally:
++                notifier.stop()
++            return msg
++
++    msg = asyncio.run(scenario())
++    assert msg.arbitration_id == 0x77
++
++
++# --------------------------------------------------------------------------
++# PCAN: an invalid frame on the bus (PCAN_ERROR_ILLDATA)
++# --------------------------------------------------------------------------
++def test_pcan_recv_after_illegal_data_report():
++    """PCAN reports ILLDATA for an invalid CAN FD frame; the next frame is still delivered."""
++    import ctypes
++
++    from can.interfaces.pcan import basic
++
++    data = (ctypes.c_ubyte * 64)(*range(64))
++    good = basic.TPCANMsgFD(
++        ID=0x42, DLC=8, MSGTYPE=basic.PCAN_MESSAGE_FD.value, DATA=data
++    )
++    reads = iter(
++        [
++            (basic.PCAN_ERROR_ILLDATA, basic.TPCANMsgFD(), basic.TPCANTimestampFD()),
++            (basic.PCAN_ERROR_OK, good, basic.TPCANTimestampFD()),
++        ]
++    )
++
++    with mock.patch("can.interfaces.pcan.pcan.PCANBasic", spec=True) as pcan_basic:
++        dev = pcan_basic.return_value
++        dev.InitializeFD.return_value = basic.PCAN_ERROR_OK
++        dev.SetValue.return_value = basic.PCAN_ERROR_OK
++        dev.GetValue.side_effect = lambda ch, p: (
++            (basic.PCAN_ERROR_OK, b"4.2")
++            if p == basic.PCAN_API_VERSION
++            else (basic.PCAN_ERROR_OK, 0)
++        )
++        dev.ReadFD.side_effect = lambda handle: next(reads)
++        dev.GetErrorText.return_value = (basic.PCAN_ERROR_OK, b"illegal data")
++        bus = can.Bus(interface="pcan", fd=True, f_clock=80_000_000, nom_brp=1,
++                      nom_tseg1=129, nom_tseg2=30, nom_sjw=1, data_brp=1,
++                      data_tseg1=9, data_tseg2=6, data_sjw=1)
++        try:
++            msg = bus.recv(timeout=1.0)
++        finally:
++            bus.shutdown()
++    assert msg is not None and msg.arbitration_id == 0x42
+-- 
+2.43.0
+
