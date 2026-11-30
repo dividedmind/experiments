@@ -73,3 +73,7 @@ target/
 # IDEs
 .vscode/
 .idea/
+
+# AppMap
+tmp/appmap/
+.appmap/
