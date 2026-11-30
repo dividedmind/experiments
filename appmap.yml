@@ -7,5 +7,18 @@ packages:
   # Called on every send/recv of the in-memory bus the tests use; a guard with
   # no behavior of its own, and the largest single cost in the recordings.
   - interfaces.virtual.VirtualBus._check_if_open
+  # Bit-timing search loops build thousands of BitTiming objects per test and
+  # time out under the recorder; bit_timing.py is unchanged in this range.
+  - bit_timing
+  # Per-message helpers called thousands of times by data-heavy tests.
+  - util.dlc2len
+  - util.len2dlc
+  - message.Message._check
+  - message.Message.equals
 - path: test
+  exclude:
+  # Test doubles polled in tight loops by the existing suite.
+  - serial_test.SerialDummy
+  - test_kvaser.KvaserTest.canReadWait
+  - message_helper
 record_test_cases: false
