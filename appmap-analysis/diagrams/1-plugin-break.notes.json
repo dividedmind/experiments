@@ -1,0 +1,65 @@
+{
+  "pageTitle": "Plugin break",
+  "title": "#1 \u00b7 A 4.4 plugin can no longer send periodic messages",
+  "subtitle": "test_send_periodic_on_legacy_plugin_interface, recorded on v4.4.2 (base) and main @ a39e63ea (head). Red: ran on 4.4.2 only. Amber: ran on both, differently.",
+  "laneLabels": {
+    "package:test/fake_peers": {
+      "name": "plugin",
+      "sub": "written for 4.4 (test fake)"
+    },
+    "package:can/bus": {
+      "name": "BusABC",
+      "sub": "can/bus.py"
+    },
+    "package:can/broadcastmanager": {
+      "name": "periodic sender",
+      "sub": "can/broadcastmanager.py"
+    }
+  },
+  "hide": [
+    "shutdown",
+    "stop_all_periodic_tasks",
+    "stop"
+  ],
+  "steps": [
+    {
+      "at": "send_periodic",
+      "heading": "1 \u00b7 The app asks for a message every 10 ms"
+    },
+    {
+      "at": "_run",
+      "heading": "2 \u00b7 On 4.4.2 a sender thread ran; on main it never starts"
+    }
+  ],
+  "notes": [
+    {
+      "under": "send_periodic",
+      "kind": "info",
+      "heading": "can/bus.py:280 (main)",
+      "mono": true,
+      "lines": [
+        "self._send_periodic_internal(",
+        "    msgs, period, duration, autostart, modifier_callback)"
+      ]
+    },
+    {
+      "end": "_send_periodic_internal",
+      "kind": "error",
+      "heading": "Recorded on main",
+      "lines": [
+        "The plugin receives modifier_callback=True:",
+        "the new autostart flag lands in the 4th slot.",
+        "TypeError: \u2026 takes from 3 to 5 positional arguments but 6 were given"
+      ]
+    },
+    {
+      "after": "_run",
+      "kind": "info",
+      "lines": [
+        "4.4.2: the plugin's send ran 11 times in 0.1 s.",
+        "main: nothing is sent."
+      ]
+    }
+  ],
+  "exceptionMessages": false
+}

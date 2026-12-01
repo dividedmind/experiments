@@ -1,0 +1,102 @@
+{
+  "pageTitle": "Deferred start",
+  "title": "#2 \u00b7 A sender started 0.4 s after it was created sends nothing",
+  "subtitle": "test_thread_task_deferred_start_sends_for_duration, recorded on main @ a39e63ea: send every 10 ms for 0.3 s, created with autostart=False, started 0.4 s later.",
+  "laneLabels": {
+    "package:can/bus": {
+      "name": "BusABC",
+      "sub": "can/bus.py"
+    },
+    "package:can/broadcastmanager": {
+      "name": "periodic sender",
+      "sub": "ThreadBasedCyclicSendTask"
+    },
+    "package:test": {
+      "name": "test helper",
+      "sub": "_drain: read the receiving bus"
+    }
+  },
+  "hide": [
+    "Bus",
+    "_check_and_convert_messages",
+    "shutdown",
+    "stop_all_periodic_tasks",
+    "recv"
+  ],
+  "steps": [
+    {
+      "at": "send_periodic",
+      "heading": "1 \u00b7 The app prepares a sender, not started yet"
+    },
+    {
+      "at": "start",
+      "heading": "2 \u00b7 0.4 s later it starts the sender"
+    },
+    {
+      "at": "_run",
+      "heading": "3 \u00b7 The sender thread runs and returns at once"
+    },
+    {
+      "at": "_drain",
+      "heading": "4 \u00b7 The receiving side counts what arrived"
+    }
+  ],
+  "notes": [
+    {
+      "end": "send_periodic",
+      "kind": "info",
+      "heading": "can/broadcastmanager.py:302, in __init__ (not recorded)",
+      "mono": true,
+      "lines": [
+        "self.end_time = time.perf_counter() + duration"
+      ]
+    },
+    {
+      "before": "start",
+      "kind": "info",
+      "plain": true,
+      "lines": [
+        "time.sleep(0.4) in the test: the 0.3 s window has already closed"
+      ]
+    },
+    {
+      "end": "_run",
+      "kind": "error",
+      "heading": "Recorded: _run made no send call",
+      "mono": false,
+      "lines": [
+        "broadcastmanager.py:358 checks end_time before the first send,",
+        "finds it in the past, and exits.",
+        {
+          "text": "Control, no duration: the same thread sends 11 times in 0.1 s.",
+          "bold": false
+        }
+      ]
+    },
+    {
+      "end": "_drain",
+      "kind": "error",
+      "lines": [
+        "_drain returned 0 (about 30 expected).",
+        "SocketCAN's kernel scheduler starts the 0.3 s at start() instead."
+      ]
+    }
+  ],
+  "lanes": [
+    {
+      "id": "thread",
+      "name": "sender thread",
+      "sub": "started by start()"
+    }
+  ],
+  "callers": {
+    "_run": "thread"
+  },
+  "laneOrder": [
+    "test",
+    "package:can/bus",
+    "package:can/broadcastmanager",
+    "thread",
+    "package:test"
+  ]
+}

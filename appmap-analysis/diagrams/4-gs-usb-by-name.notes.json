@@ -1,0 +1,21 @@
+{
+  "pageTitle": "gs_usb by name",
+  "title": "#4 · Opening a gs_usb adapter by name, the 4.4 way, now fails",
+  "subtitle": "test_gs_usb_open_with_channel_name_only: can.Bus(interface=\"gs_usb\", channel=\"candleLight\", bitrate=250000), recorded on v4.4.2 (base) and main @ a39e63ea (head) against a fake USB adapter. Red: ran on 4.4.2 only.",
+  "laneLabels": {
+    "package:can": {"name": "can.Bus()", "sub": "opens the interface"},
+    "package:test/fake_peers": {"name": "USB adapter", "sub": "gs_usb library (test fake)"}
+  },
+  "hide": ["load_config", "_rename_kwargs", "_get_class_for_interface", "set_filters", "shutdown", "stop"],
+  "exceptionMessages": false,
+  "steps": [
+    {"at": "Bus", "heading": "1 · Open by name"},
+    {"at": "find", "heading": "2 · Finding the adapter"}
+  ],
+  "notes": [
+    {"under": "Bus", "kind": "info", "heading": "can/interfaces/gs_usb.py:42-48, GsUsbBus.__init__ on main (not recorded)", "mono": true,
+     "lines": ["if index is None and address is None and bus is None:", "    index = channel                # \"candleLight\"", "...", "devs = GsUsb.scan()", "if len(devs) <= index:          # int <= str"]},
+    {"end": "Bus", "kind": "error", "heading": "Recorded on main",
+     "lines": ["TypeError: '<=' not supported between instances of 'int' and 'str'", "4.4.2 called find(bus=None, address=None), then set_timing() and start():", "the first adapter opened."]}
+  ]
+}

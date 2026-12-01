@@ -63,6 +63,10 @@ introduced by `7a3d23fa`
 calls this hook to start a periodic sender. In 4.4.2 the hook was called as
 `(msgs, period, duration, modifier_callback)`.
 
+![The same test on 4.4.2 and on main: the plugin call that now raises, and the sender thread that no longer runs](diagrams/1-plugin-break.png)
+
+<sub>Diagram drawn from the recordings with the appmap-diagram skill; the page is [`diagrams/1-plugin-break.html`](diagrams/1-plugin-break.html) and its notes are [`diagrams/1-plugin-break.notes.json`](diagrams/1-plugin-break.notes.json).</sub>
+
 ```
 $ node analyze.mjs tree evidence/base/test_send_periodic_on_legacy_plugin_interface.appmap.json --params --focus send_periodic --depth 3
 BusABC#send_periodic(msgs=can.Message(timestamp=0.0, arbitration_…, period=0.01, duration=None, store_task=True, modifier_callback=None) -> <can.broadcastmanager.ThreadBasedCyclic…   <thread 1>
@@ -111,6 +115,10 @@ introduced by `7a3d23fa` (the underlying cause, computing the end time in the co
 should send for `duration` seconds once the program calls `task.start()`. Every interface without
 a hardware scheduler uses the thread-based sender, `ThreadBasedCyclicSendTask`.
 
+![The deferred start on main: the sender thread runs and returns without a single send](diagrams/2-deferred-start.png)
+
+<sub>Diagram drawn from the recordings with the appmap-diagram skill; the page is [`diagrams/2-deferred-start.html`](diagrams/2-deferred-start.html) and its notes are [`diagrams/2-deferred-start.notes.json`](diagrams/2-deferred-start.notes.json).</sub>
+
 ```
 $ node analyze.mjs tree evidence/head/test_thread_task_deferred_start_sends_for_duration.appmap.json --params --hide …
 BusABC#send_periodic(…, period=0.01, duration=0.3, store_task=True, autostart=False, modifier_callback=None) -> <can.broadcastmanager.ThreadBasedCyclic…   <thread 1>
@@ -157,6 +165,10 @@ the shutdown path is *source only* · introduced by `7a3d23fa`
 `CyclicSendTask._tx_setup` sends the set-up command and, as a side effect, sets `self.flags`,
 which `stop()` and `modify_data()` need. With `autostart=False`, `_tx_setup` is skipped.
 
+![Stopping a SocketCAN task that was never started, and the shutdown path that leads there](diagrams/3-bcm-stop-before-start.png)
+
+<sub>Diagram drawn from the recordings with the appmap-diagram skill; the page is [`diagrams/3-bcm-stop-before-start.html`](diagrams/3-bcm-stop-before-start.html) and its notes are [`diagrams/3-bcm-stop-before-start.notes.json`](diagrams/3-bcm-stop-before-start.notes.json).</sub>
+
 ```
 $ node analyze.mjs tree evidence/head/test_bcm_task_stop_before_start.appmap.json
 CyclicSendTaskABC._check_and_convert_messages   <thread 1>
@@ -195,6 +207,10 @@ a task that was never started do nothing. Regression tests:
 **Background.** In 4.4.2, `can.Bus(interface="gs_usb", channel="candleLight", bitrate=…)` without
 `index`, `bus` or `address` opened the first adapter found. The new command-line support uses
 `channel` as the adapter number when none of those three is given.
+
+![Opening a gs_usb adapter by name on 4.4.2 and on main](diagrams/4-gs-usb-by-name.png)
+
+<sub>Diagram drawn from the recordings with the appmap-diagram skill; the page is [`diagrams/4-gs-usb-by-name.html`](diagrams/4-gs-usb-by-name.html) and its notes are [`diagrams/4-gs-usb-by-name.notes.json`](diagrams/4-gs-usb-by-name.notes.json).</sub>
 
 ```
 $ node analyze.mjs tree evidence/base/test_gs_usb_open_with_channel_name_only.appmap.json --params --hide _rename_kwargs,load_config,_get_class_for_interface --depth 2

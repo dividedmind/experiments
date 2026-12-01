@@ -1,0 +1,24 @@
+{
+  "pageTitle": "Stop before start",
+  "title": "#3 · Closing a SocketCAN bus with an unstarted periodic task fails",
+  "subtitle": "test_bcm_task_stop_before_start, recorded on main @ a39e63ea, against a fake kernel broadcast-manager socket. The shutdown path above the recorded stop() is read from the source.",
+  "laneLabels": {
+    "package:can/broadcastmanager": {"name": "task base class", "sub": "can/broadcastmanager.py"},
+    "package:can/interfaces/socketcan/socketcan": {"name": "SocketCAN task", "sub": "CyclicSendTask, socketcan.py"}
+  },
+  "exceptionMessages": false,
+  "steps": [
+    {"at": "_check_and_convert_messages", "heading": "1 · The app creates a task with autostart=False"},
+    {"at": "stop", "heading": "2 · The bus shuts down and stops its tasks"}
+  ],
+  "notes": [
+    {"after": "_check_and_convert_messages", "kind": "info", "heading": "socketcan.py:353-363, in __init__ (not recorded)", "mono": true,
+     "lines": ["if autostart:", "    self._tx_setup(self.messages)   # the only place", "                                    # that sets self.flags"]},
+    {"before": "stop", "kind": "info", "heading": "On a real bus (source, not run here)", "mono": true,
+     "lines": ["SocketcanBus.shutdown()          socketcan.py:733", "  -> BusABC.shutdown()", "    -> stop_all_periodic_tasks()  bus.py:364", "      -> task.stop()"]},
+    {"end": "stop", "kind": "error", "heading": "Recorded: AttributeError: 'CyclicSendTask' object has no attribute 'flags'", "mono": true,
+     "lines": ["build_bcm_tx_delete_header(self.task_id, self.flags)   socketcan.py:426"]},
+    {"after": "stop", "kind": "error", "heading": "Then, on a real bus (source)",
+     "lines": ["shutdown() stops at the exception: the broadcast-manager", "sockets and the raw CAN socket are never closed (socketcan.py:734-738)."]}
+  ]
+}
