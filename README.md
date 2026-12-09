@@ -32,11 +32,14 @@ Push about every 5 minutes. A thermostat's line breaks when readings are more th
 
 ## Reading
 
-- `GET /api/sensors`: sensors, the overall time extent and the allowed bucket steps.
-- `GET /api/series?from=<unix>&to=<unix>&step=<s>[&ids=a,b]`: per sensor `[[ts, current, set, heating], …]`.
-  `step=0` returns raw readings (range at most 14 days). Otherwise it returns averages per bucket, where `heating` is the share of readings with heating on.
+- `GET /api/sensors`: the list of sensors, with each one's gap threshold.
+- `GET /api/sync?r=<received_at>&s=<sensor_id>&t=<ts>`: rows stored after that cursor, in pages of
+  10 000: `{rows: [[sensor_id, ts, current, set, heating], …], cursor: [r, s, t], more}`. Leave out the cursor to get everything.
 
-Each query reads per sensor through the `(sensor_id, ts)` primary key, so D1 counts only the rows in the requested range.
+Every row has a `received_at` (when the server stored it; manual inserts and `UPDATE`s set it too).
+The page keeps a copy of all readings in IndexedDB and on each visit and refresh asks only for rows
+stored since its last sync (re-reading a 2-minute overlap). It does all bucketing for zoomed-out views itself.
+Deleted rows don't propagate: after deleting data, open the page once with `?resync` to download everything again.
 
 Display names and colors:
 
@@ -51,7 +54,7 @@ npx wrangler d1 execute thermo --remote --command \
 npm install
 npx wrangler login
 npm run deploy                         # first deploy also creates the D1 database "thermo"
-npm run migrate:remote
+npm run migrate:remote                 # also after pulling changes that add migrations
 npx wrangler secret put PUSH_TOKEN     # e.g. `openssl rand -hex 32`
 npx wrangler secret put LATITUDE       # outside-temperature location, kept out of the repo
 npx wrangler secret put LONGITUDE

@@ -6,7 +6,9 @@ const LANE_HEIGHT = 14;
 
 const el = document.getElementById("chart");
 const statusEl = document.getElementById("status");
-let chart, meta, thermostats, loaded = null, reqSeq = 0;
+const STEPS = [0, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400];
+const SYNC_OVERLAP = 120; // re-read this many seconds of received_at: covers writes that commit out of order
+let chart, meta, thermostats, loaded = null;
 const lines = {}; // sensor id -> { data: [[t,c,s,h]...], step }
 const OVERVIEW_ID = "outside"; // sensor drawn as the sparkline in the pan slider
 const OVERVIEW_BUCKETS = 400;
@@ -108,8 +110,9 @@ function buildOption() {
     });
   }
 
-  const xMin = meta.extent[0] * 1000;
-  const xMax = Math.max(meta.extent[1], Date.now() / 1000) * 1000;
+  const [x0, x1] = extent();
+  const xMin = x0 * 1000;
+  const xMax = Math.max(x1, Date.now() / 1000) * 1000;
   return {
     animation: false,
     backgroundColor: th.surface,
@@ -251,71 +254,166 @@ function visible() {
 
 const overviewSensor = () => meta.sensors.find((s) => s.id === OVERVIEW_ID) || { gap: 3600 };
 
-async function fetchSeries(from, to, step, ids) {
-  const q = new URLSearchParams({ from: Math.floor(from), to: Math.ceil(to), step });
-  if (ids) q.set("ids", ids.join(","));
-  const r = await fetch(`/api/series?${q}`);
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.json();
+// ---------- local copy of the readings ----------
+// All readings are kept in IndexedDB and in memory (id -> [[ts, current, set, heating]] sorted by ts).
+// /api/sync sends only rows stored on the server after our cursor, so a page open costs one small request.
+// Add ?resync to the URL to drop the local copy and download everything again.
+
+const raw = {};
+const aggMemo = new Map(); // `${id}|${step}` -> bucketed rows; cleared when data changes
+let cursor = null; // [received_at, sensor_id, ts] of the last synced row
+let idb = null;
+
+const idbReq = (r) => new Promise((res, rej) => ((r.onsuccess = () => res(r.result)), (r.onerror = () => rej(r.error))));
+const idbDone = (tx) =>
+  new Promise((res, rej) => ((tx.oncomplete = res), (tx.onerror = tx.onabort = () => rej(tx.error))));
+
+async function idbOpen() {
+  if (!window.indexedDB) return null;
+  try {
+    if (new URLSearchParams(location.search).has("resync")) await idbReq(indexedDB.deleteDatabase("thermo"));
+    const req = indexedDB.open("thermo", 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore("readings", { keyPath: ["s", "t"] });
+      req.result.createObjectStore("meta");
+    };
+    return await idbReq(req);
+  } catch (err) {
+    console.warn("IndexedDB unavailable, keeping data in memory only", err);
+    return null;
+  }
 }
 
-// replace everything from `fromT` on with `rows`
-const mergeTail = (old, rows, fromT) => old.filter((r) => r[0] < fromT).concat(rows);
+async function loadLocal() {
+  if (!idb) return;
+  const tx = idb.transaction(["readings", "meta"]);
+  const [rows, cur, sensors] = await Promise.all([
+    idbReq(tx.objectStore("readings").getAll()), // in key order: by sensor, then ts
+    idbReq(tx.objectStore("meta").get("cursor")),
+    idbReq(tx.objectStore("meta").get("sensors")),
+  ]);
+  for (const r of rows) (raw[r.s] ||= []).push([r.t, r.c, r.p, r.h]);
+  cursor = cur ?? null;
+  return sensors;
+}
 
-async function loadOverview(tailOnly = false) {
-  const now = Date.now() / 1000;
-  if (!tailOnly) {
-    const span = now - meta.extent[0];
-    overview.step = meta.steps.find((st) => st >= 900 && span / st <= OVERVIEW_BUCKETS) ?? meta.steps[meta.steps.length - 1];
-    overview.data = [];
+// insert or replace rows [[sensor, ts, current, set, heating]] in the in-memory arrays
+function merge(rows) {
+  for (const [id, t, c, p, h] of rows) {
+    const arr = (raw[id] ||= []);
+    const row = [t, c, p, h];
+    if (!arr.length || t > arr[arr.length - 1][0]) {
+      arr.push(row);
+      continue;
+    }
+    const i = lowerBound(arr, t);
+    if (arr[i]?.[0] === t) arr[i] = row;
+    else arr.splice(i, 0, row);
   }
-  const last = overview.data[overview.data.length - 1];
-  const from = last ? last[0] : meta.extent[0] - overview.step;
-  const body = await fetchSeries(from, now, overview.step, [OVERVIEW_ID]);
-  overview.data = mergeTail(overview.data, body.data[OVERVIEW_ID] || [], from);
+  if (rows.length) aggMemo.clear();
+}
+
+async function persist(rows, cur) {
+  if (!idb) return;
+  const tx = idb.transaction(["readings", "meta"], "readwrite");
+  const st = tx.objectStore("readings");
+  for (const [s, t, c, p, h] of rows) st.put({ s, t, c, p, h });
+  tx.objectStore("meta").put(cur, "cursor");
+  await idbDone(tx);
+}
+
+// pull everything new from the server; returns the number of rows received
+async function sync() {
+  let total = 0;
+  // the first page re-reads a little before the cursor; later pages follow the server's cursor exactly
+  let q = cursor ? { r: cursor[0] - SYNC_OVERLAP, s: "", t: -1 } : {};
+  for (;;) {
+    const r = await fetch(`/api/sync?${new URLSearchParams(q)}`);
+    if (!r.ok) throw new Error(`sync: HTTP ${r.status}`);
+    const body = await r.json();
+    merge(body.rows);
+    // never move the cursor backwards (the overlap page can end before it)
+    if (!cursor || body.cursor[0] > cursor[0] || (body.cursor[0] === cursor[0] && body.rows.length)) cursor = body.cursor;
+    await persist(body.rows, cursor);
+    total += body.rows.length;
+    if (!body.more) return total;
+    q = { r: body.cursor[0], s: body.cursor[1], t: body.cursor[2] };
+    statusEl.textContent = `syncing… ${total} rows`;
+  }
+}
+
+// ---------- views of the local copy ----------
+
+function lowerBound(arr, t) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid][0] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function extent() {
+  let lo = Infinity, hi = -Infinity;
+  for (const arr of Object.values(raw)) {
+    if (!arr.length) continue;
+    lo = Math.min(lo, arr[0][0]);
+    hi = Math.max(hi, arr[arr.length - 1][0]);
+  }
+  return lo === Infinity ? null : [lo, hi];
+}
+
+// rows for a sensor at a resolution: raw, or bucket averages [[bucketStart, current, set, heatingShare]]
+function rowsAt(id, step) {
+  const src = raw[id] || [];
+  if (step === 0) return src;
+  const key = `${id}|${step}`;
+  if (aggMemo.has(key)) return aggMemo.get(key);
+  const out = [];
+  let b = null, n = [0, 0, 0], sum = [0, 0, 0];
+  const flush = () => b !== null && out.push([b, ...sum.map((x, i) => (n[i] ? x / n[i] : null))]);
+  for (const r of src) {
+    const bt = r[0] - (r[0] % step);
+    if (bt !== b) {
+      flush();
+      b = bt;
+      n = [0, 0, 0];
+      sum = [0, 0, 0];
+    }
+    for (let i = 0; i < 3; i++) if (r[i + 1] != null) (sum[i] += r[i + 1]), n[i]++;
+  }
+  flush();
+  aggMemo.set(key, out);
+  return out;
+}
+
+const slice = (rows, from, to) => rows.slice(lowerBound(rows, from), lowerBound(rows, to + 1));
+
+function setOverview() {
+  const [x0] = extent();
+  const span = Date.now() / 1000 - x0;
+  overview.step = STEPS.find((st) => st >= 900 && span / st <= OVERVIEW_BUCKETS) ?? STEPS[STEPS.length - 1];
+  overview.data = rowsAt(OVERVIEW_ID, overview.step);
   chart.setOption({ series: [{ id: "overview", data: lineData(overview.data, 1, gapFor(overviewSensor(), overview.step)) }] });
-}
-
-// append readings newer than what's loaded (cheap on D1 reads, unlike reloading the window)
-async function loadTail() {
-  if (!loaded) return;
-  const now = Date.now() / 1000;
-  // pushes are stamped with arrival time, so nothing new lands before the newest loaded reading
-  const lastTs = Math.max(loaded.from, ...meta.sensors.map((s) => lines[s.id]?.data.at(-1)?.[0] ?? 0));
-  const from = Math.max(loaded.from, lastTs - Math.max(loaded.step, 600));
-  const body = await fetchSeries(from, now, loaded.step);
-  for (const [id, data] of Object.entries(body.data)) {
-    const L = (lines[id] ||= { data: [], step: loaded.step });
-    L.data = mergeTail(L.data, data, from);
-  }
-  loaded.to = Math.max(loaded.to, Math.ceil(now));
-  applyData();
 }
 
 function pickStep(span) {
   if (span <= RAW_MAX_SPAN) return 0;
-  return meta.steps.find((st) => st > 0 && span / st <= MAX_BUCKETS) ?? meta.steps[meta.steps.length - 1];
+  return STEPS.find((st) => st > 0 && span / st <= MAX_BUCKETS) ?? STEPS[STEPS.length - 1];
 }
 
-async function load(force = false) {
+// put the visible window (plus a span of margin each side) into the chart
+function load(force = false) {
   const [s, e] = visible();
   const span = e - s;
   const step = pickStep(span);
   if (!force && loaded && loaded.step === step && loaded.from <= s && loaded.to >= e) return fitY();
-  // fetch a margin on both sides so panning doesn't immediately show blanks
   const from = Math.floor(s - span), to = Math.ceil(e + span);
-  const seq = ++reqSeq;
-  statusEl.textContent = "loading…";
-  try {
-    const body = await fetchSeries(from, to, step);
-    if (seq !== reqSeq) return;
-    for (const [id, data] of Object.entries(body.data)) lines[id] = { data, step: body.step };
-    loaded = { from, to, step };
-    applyData();
-    statusEl.textContent = step ? `${step >= 3600 ? step / 3600 + " h" : step / 60 + " min"} averages` : "";
-  } catch (err) {
-    if (seq === reqSeq) statusEl.textContent = `load failed: ${err.message}`;
-  }
+  for (const sen of meta.sensors) lines[sen.id] = { data: slice(rowsAt(sen.id, step), from, to), step };
+  loaded = { from, to, step };
+  applyData();
+  statusEl.textContent = step ? `${step >= 3600 ? step / 3600 + " h" : step / 60 + " min"} averages` : "";
 }
 
 function zoomTo(spanSec) {
@@ -328,21 +426,28 @@ function zoomTo(spanSec) {
 let debounce;
 function onZoom() {
   clearTimeout(debounce);
-  debounce = setTimeout(load, 200);
+  debounce = setTimeout(load, 50);
   fitY();
 }
 
-async function refreshMeta() {
+// ---------- page lifecycle ----------
+
+async function fetchSensors() {
   const r = await fetch("/api/sensors");
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.json();
+  const body = await r.json();
+  if (idb) idb.transaction("meta", "readwrite").objectStore("meta").put(body.sensors, "sensors");
+  return body;
 }
 
-async function init() {
-  meta = await refreshMeta();
+function setSensors(m) {
+  meta = m;
   thermostats = meta.sensors.filter((s) => s.kind === "thermostat");
-  if (!meta.extent) {
-    el.outerHTML = `<p id="empty">No readings yet.</p>`;
+}
+
+function render() {
+  if (!extent()) {
+    statusEl.textContent = "no readings yet";
     return;
   }
   chart?.dispose();
@@ -351,34 +456,67 @@ async function init() {
   zoomTo(2 * 86400);
   chart.on("datazoom", onZoom);
   chart.on("legendselectchanged", fitY);
-  await Promise.all([load(true), loadOverview()]);
+  load(true);
+  setOverview();
 }
 
-// keep following new data; if the view ends at "now", slide it along
-setInterval(async () => {
-  if (!chart) return init();
-  const fresh = await refreshMeta().catch(() => null);
-  if (!fresh?.extent) return;
-  if (fresh.sensors.length !== meta.sensors.length) return init();
+// after new data: extend the time axis; if the view ends at "now", slide it along
+function refresh() {
+  if (!chart) return render();
   const o = chart.getOption();
   const dz = o.dataZoom[0];
   const oldMin = o.xAxis[0].min, oldMax = o.xAxis[0].max;
-  const newMax = Math.max(fresh.extent[1], Date.now() / 1000) * 1000;
-  meta = fresh;
+  const [x0, x1] = extent();
+  const newMin = x0 * 1000, newMax = Math.max(x1, Date.now() / 1000) * 1000;
   const a = oldMin + ((oldMax - oldMin) * dz.start) / 100, b = oldMin + ((oldMax - oldMin) * dz.end) / 100;
-  const follow = dz.end > 99.5;
-  chart.setOption({ xAxis: [{ max: newMax }, { max: newMax }] });
-  const [s, e] = follow ? [a + newMax - oldMax, newMax] : [a, b];
+  const [s, e] = dz.end > 99.5 ? [a + newMax - oldMax, newMax] : [a, b];
+  chart.setOption({ xAxis: [{ min: newMin, max: newMax }, { min: newMin, max: newMax }] });
   chart.dispatchAction({
     type: "dataZoom",
-    start: ((s - oldMin) / (newMax - oldMin)) * 100,
-    end: ((e - oldMin) / (newMax - oldMin)) * 100,
+    start: Math.max(0, ((s - newMin) / (newMax - newMin)) * 100),
+    end: Math.min(100, ((e - newMin) / (newMax - newMin)) * 100),
   });
-  await Promise.all([loadTail(), loadOverview(true)]).catch((err) => (statusEl.textContent = `refresh failed: ${err.message}`));
+  load(true);
+  setOverview();
+}
+
+async function syncAndShow() {
+  statusEl.textContent = "syncing…";
+  const n = await sync();
+  if (n || chart) refresh();
+  else render();
+  if (!chart) return;
+  if (!loaded?.step) statusEl.textContent = "";
+}
+
+async function init() {
+  idb = await idbOpen();
+  const cachedSensors = await loadLocal().catch((err) => (console.warn(err), null));
+  let fresh = null;
+  try {
+    fresh = await fetchSensors();
+  } catch (err) {
+    if (!cachedSensors) throw err;
+  }
+  setSensors(fresh || { sensors: cachedSensors });
+  render(); // from the local copy, before talking to the server
+  await syncAndShow().catch((err) => (statusEl.textContent = `sync failed: ${err.message}`));
+}
+
+setInterval(async () => {
+  try {
+    const fresh = await fetchSensors();
+    const changed = JSON.stringify(fresh.sensors) !== JSON.stringify(meta.sensors);
+    setSensors(fresh);
+    if (changed) chart = (chart?.dispose(), null); // new sensor, name or color: rebuild the chart
+    await syncAndShow();
+  } catch (err) {
+    statusEl.textContent = `refresh failed: ${err.message}`;
+  }
 }, 5 * 60 * 1000);
 
 document.querySelectorAll("header button").forEach((b) =>
-  b.addEventListener("click", () => zoomTo(b.dataset.span === "all" ? "all" : Number(b.dataset.span))),
+  b.addEventListener("click", () => chart && zoomTo(b.dataset.span === "all" ? "all" : Number(b.dataset.span))),
 );
 window.addEventListener("resize", () => chart?.resize());
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
@@ -386,7 +524,8 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   const { start, end } = chart.getOption().dataZoom[0];
   chart.setOption(buildOption(), { notMerge: true });
   chart.dispatchAction({ type: "dataZoom", start, end });
-  applyData();
+  load(true);
+  setOverview();
 });
 
 init().catch((err) => (statusEl.textContent = `failed: ${err.message}`));

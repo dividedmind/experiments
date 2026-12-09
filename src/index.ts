@@ -9,8 +9,7 @@ interface Env {
 
 const WEATHER_ID = "outside";
 const WEATHER_GAP = 3600; // Open-Meteo "current" updates every 15 min
-const STEPS = [0, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400];
-const MAX_RAW_RANGE = 14 * 86400;
+const SYNC_PAGE = 10000;
 const MAX_BATCH = 100;
 
 const json = (body: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -22,7 +21,7 @@ export default {
     try {
       if (url.pathname === "/api/readings" && req.method === "POST") return await push(req, env);
       if (url.pathname === "/api/sensors" && req.method === "GET") return await sensors(env);
-      if (url.pathname === "/api/series" && req.method === "GET") return await series(url, env);
+      if (url.pathname === "/api/sync" && req.method === "GET") return await sync(url, env);
       return json({ error: "not found" }, 404);
     } catch (e) {
       console.error(e);
@@ -115,60 +114,39 @@ type SensorRow = { id: string; kind: string; name: string | null; color: string 
 
 async function sensors(env: Env): Promise<Response> {
   const { results } = await env.DB.prepare("SELECT id, kind, name, color FROM sensor ORDER BY kind DESC, id").all<SensorRow>();
-  // per-sensor index lookups: cheap on D1's rows-read accounting, unlike a global MIN/MAX scan
-  const first = env.DB.prepare("SELECT ts FROM reading WHERE sensor_id = ?1 ORDER BY ts LIMIT 1");
-  const last = env.DB.prepare("SELECT ts FROM reading WHERE sensor_id = ?1 ORDER BY ts DESC LIMIT 1");
-  const ends = results.length
-    ? await env.DB.batch<{ ts: number }>(results.flatMap((s) => [first.bind(s.id), last.bind(s.id)]))
-    : [];
-  const tss = ends.flatMap((r) => r.results.map((x) => x.ts));
   const gap = Number(env.GAP_SECONDS) || 1200;
   return json(
-    {
-      sensors: results.map((s) => ({ ...s, gap: s.kind === "weather" ? WEATHER_GAP : gap })),
-      extent: tss.length ? [Math.min(...tss), Math.max(...tss)] : null,
-      steps: STEPS,
-    },
+    { sensors: results.map((s) => ({ ...s, gap: s.kind === "weather" ? WEATHER_GAP : gap })) },
     200,
     { "Cache-Control": "no-store" },
   );
 }
 
-async function series(url: URL, env: Env): Promise<Response> {
-  const from = Number(url.searchParams.get("from"));
-  const to = Number(url.searchParams.get("to"));
-  const step = Number(url.searchParams.get("step") ?? 0);
-  if (!Number.isInteger(from) || !Number.isInteger(to) || to <= from) return json({ error: "bad from/to" }, 400);
-  if (!STEPS.includes(step)) return json({ error: `step must be one of ${STEPS.join(", ")}` }, 400);
-  if (step === 0 && to - from > MAX_RAW_RANGE) return json({ error: "range too long for raw data" }, 400);
-  if (step > 0 && (to - from) / step > 5000) return json({ error: "too many buckets" }, 400);
-
-  let { results: ids } = await env.DB.prepare("SELECT id FROM sensor").all<{ id: string }>();
-  const only = url.searchParams.get("ids");
-  if (only) {
-    const want = new Set(only.split(","));
-    ids = ids.filter(({ id }) => want.has(id));
-  }
-  // queries are per sensor so they use the (sensor_id, ts) primary key
-  const q =
-    step === 0
-      ? env.DB.prepare(
-          `SELECT ts AS t, current AS c, setpoint AS s, heating AS h
-           FROM reading WHERE sensor_id = ?1 AND ts BETWEEN ?2 AND ?3 ORDER BY ts`,
-        )
-      : env.DB.prepare(
-          `SELECT ts - ts % CAST(?4 AS INTEGER) AS t, ROUND(AVG(current), 2) AS c, ROUND(AVG(setpoint), 2) AS s,
-                  ROUND(AVG(heating), 3) AS h
-           FROM reading WHERE sensor_id = ?1 AND ts BETWEEN ?2 AND ?3 GROUP BY t ORDER BY t`,
-        );
-  const res = ids.length
-    ? await env.DB.batch<{ t: number; c: number | null; s: number | null; h: number | null }>(
-        ids.map(({ id }) => (step === 0 ? q.bind(id, from, to) : q.bind(id, from, to, step))),
-      )
-    : [];
-  const data: Record<string, [number, number | null, number | null, number | null][]> = {};
-  ids.forEach(({ id }, i) => (data[id] = res[i].results.map((r) => [r.t, r.c, r.s, r.h])));
-  return json({ from, to, step, data });
+// Rows stored after a cursor, in (received_at, sensor_id, ts) order, for clients that keep a copy.
+// GET /api/sync?r=<received_at>&s=<sensor_id>&t=<ts>   (omit all three for everything)
+// -> { rows: [[sensor_id, ts, current, setpoint, heating], …], cursor: [r, s, t], more: bool }
+async function sync(url: URL, env: Env): Promise<Response> {
+  const r = Number(url.searchParams.get("r") ?? -1);
+  const sid = url.searchParams.get("s") ?? "";
+  const t = Number(url.searchParams.get("t") ?? -1);
+  if (!Number.isInteger(r) || !Number.isInteger(t)) return json({ error: "bad cursor" }, 400);
+  const results = await env.DB.prepare(
+    `SELECT sensor_id, ts, current, setpoint, heating, received_at FROM reading
+     WHERE (received_at, sensor_id, ts) > (?1, ?2, ?3)
+     ORDER BY received_at, sensor_id, ts LIMIT ?4`,
+  )
+    .bind(r, sid, t, SYNC_PAGE)
+    .raw<[string, number, number | null, number | null, number | null, number]>();
+  const last = results.at(-1);
+  return json(
+    {
+      rows: results.map(([s, ts, c, p, h]) => [s, ts, c, p, h]),
+      cursor: last ? [last[5], last[0], last[1]] : [r, sid, t],
+      more: results.length === SYNC_PAGE,
+    },
+    200,
+    { "Cache-Control": "no-store" },
+  );
 }
 
 // ---------- weather ----------
