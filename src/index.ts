@@ -1,0 +1,185 @@
+interface Env {
+  DB: D1Database;
+  PUSH_TOKEN: string;
+  LATITUDE: string;
+  LONGITUDE: string;
+  GAP_SECONDS: string;
+  OPEN_METEO_URL?: string; // override for local testing
+}
+
+const WEATHER_ID = "outside";
+const WEATHER_GAP = 3600; // Open-Meteo "current" updates every 15 min
+const STEPS = [0, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400];
+const MAX_RAW_RANGE = 14 * 86400;
+const MAX_BATCH = 100;
+
+const json = (body: unknown, status = 200, headers: HeadersInit = {}) =>
+  Response.json(body, { status, headers });
+
+export default {
+  async fetch(req, env): Promise<Response> {
+    const url = new URL(req.url);
+    try {
+      if (url.pathname === "/api/readings" && req.method === "POST") return await push(req, env);
+      if (url.pathname === "/api/sensors" && req.method === "GET") return await sensors(env);
+      if (url.pathname === "/api/series" && req.method === "GET") return await series(url, env);
+      return json({ error: "not found" }, 404);
+    } catch (e) {
+      console.error(e);
+      return json({ error: "internal error" }, 500);
+    }
+  },
+
+  async scheduled(_ctrl, env, ctx): Promise<void> {
+    ctx.waitUntil(pollWeather(env));
+  },
+} satisfies ExportedHandler<Env>;
+
+// ---------- push ----------
+
+async function authorized(req: Request, env: Env): Promise<boolean> {
+  const got = req.headers.get("Authorization") ?? "";
+  if (!env.PUSH_TOKEN) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(got)),
+    crypto.subtle.digest("SHA-256", enc.encode(`Bearer ${env.PUSH_TOKEN}`)),
+  ]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+type Push = { id: string; current: number | null; set: number | null; heating: number | null; ts: number };
+
+function parseItem(x: unknown, now: number): Push | string {
+  if (typeof x !== "object" || x === null) return "item is not an object";
+  const o = x as Record<string, unknown>;
+  if (typeof o.id !== "string" || !/^[\w.:-]{1,64}$/.test(o.id)) return "bad id";
+  const num = (v: unknown) => (v == null ? null : typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const current = num(o.current), set = num(o.set);
+  if (current === undefined) return `bad current for ${o.id}`;
+  if (set === undefined) return `bad set for ${o.id}`;
+  let heating: number | null;
+  if (o.heating == null) heating = null;
+  else if (typeof o.heating === "boolean") heating = o.heating ? 1 : 0;
+  else if (o.heating === 0 || o.heating === 1) heating = o.heating;
+  else return `bad heating for ${o.id}`;
+  let ts = now;
+  if (o.ts != null) {
+    if (typeof o.ts !== "number" || !Number.isInteger(o.ts) || o.ts > now + 300 || o.ts < now - 30 * 86400)
+      return `bad ts for ${o.id}`;
+    ts = o.ts;
+  }
+  return { id: o.id, current, set, heating, ts };
+}
+
+async function push(req: Request, env: Env): Promise<Response> {
+  if (!(await authorized(req, env))) return json({ error: "unauthorized" }, 401, { "WWW-Authenticate": "Bearer" });
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "invalid JSON" }, 400);
+  }
+  if (!Array.isArray(body) || body.length === 0 || body.length > MAX_BATCH)
+    return json({ error: `expected a non-empty array of at most ${MAX_BATCH} readings` }, 400);
+
+  const now = Math.floor(Date.now() / 1000);
+  const items: Push[] = [];
+  for (const x of body) {
+    const p = parseItem(x, now);
+    if (typeof p === "string") return json({ error: p }, 400);
+    items.push(p);
+  }
+
+  const newSensor = env.DB.prepare(
+    "INSERT INTO sensor (id, kind) VALUES (?1, 'thermostat') ON CONFLICT DO NOTHING",
+  );
+  // the EXISTS guard keeps pushes from writing into a non-thermostat sensor (e.g. "outside")
+  const insert = env.DB.prepare(
+    `INSERT OR REPLACE INTO reading (sensor_id, ts, current, setpoint, heating)
+     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sensor WHERE id = ?1 AND kind = 'thermostat')`,
+  );
+  const res = await env.DB.batch(
+    items.flatMap((p) => [
+      newSensor.bind(p.id),
+      insert.bind(p.id, p.ts, p.current, p.set, p.heating),
+    ]),
+  );
+  const stored = res.filter((_, i) => i % 2 === 1).reduce((n, r) => n + r.meta.changes, 0);
+  return json({ stored });
+}
+
+// ---------- read ----------
+
+type SensorRow = { id: string; kind: string; name: string | null; color: string | null };
+
+async function sensors(env: Env): Promise<Response> {
+  const { results } = await env.DB.prepare("SELECT id, kind, name, color FROM sensor ORDER BY kind DESC, id").all<SensorRow>();
+  // per-sensor index lookups: cheap on D1's rows-read accounting, unlike a global MIN/MAX scan
+  const first = env.DB.prepare("SELECT ts FROM reading WHERE sensor_id = ?1 ORDER BY ts LIMIT 1");
+  const last = env.DB.prepare("SELECT ts FROM reading WHERE sensor_id = ?1 ORDER BY ts DESC LIMIT 1");
+  const ends = results.length
+    ? await env.DB.batch<{ ts: number }>(results.flatMap((s) => [first.bind(s.id), last.bind(s.id)]))
+    : [];
+  const tss = ends.flatMap((r) => r.results.map((x) => x.ts));
+  const gap = Number(env.GAP_SECONDS) || 1200;
+  return json(
+    {
+      sensors: results.map((s) => ({ ...s, gap: s.kind === "weather" ? WEATHER_GAP : gap })),
+      extent: tss.length ? [Math.min(...tss), Math.max(...tss)] : null,
+      steps: STEPS,
+    },
+    200,
+    { "Cache-Control": "no-store" },
+  );
+}
+
+async function series(url: URL, env: Env): Promise<Response> {
+  const from = Number(url.searchParams.get("from"));
+  const to = Number(url.searchParams.get("to"));
+  const step = Number(url.searchParams.get("step") ?? 0);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || to <= from) return json({ error: "bad from/to" }, 400);
+  if (!STEPS.includes(step)) return json({ error: `step must be one of ${STEPS.join(", ")}` }, 400);
+  if (step === 0 && to - from > MAX_RAW_RANGE) return json({ error: "range too long for raw data" }, 400);
+  if (step > 0 && (to - from) / step > 5000) return json({ error: "too many buckets" }, 400);
+
+  const { results: ids } = await env.DB.prepare("SELECT id FROM sensor").all<{ id: string }>();
+  // queries are per sensor so they use the (sensor_id, ts) primary key
+  const q =
+    step === 0
+      ? env.DB.prepare(
+          `SELECT ts AS t, current AS c, setpoint AS s, heating AS h
+           FROM reading WHERE sensor_id = ?1 AND ts BETWEEN ?2 AND ?3 ORDER BY ts`,
+        )
+      : env.DB.prepare(
+          `SELECT ts - ts % CAST(?4 AS INTEGER) AS t, ROUND(AVG(current), 2) AS c, ROUND(AVG(setpoint), 2) AS s,
+                  ROUND(AVG(heating), 3) AS h
+           FROM reading WHERE sensor_id = ?1 AND ts BETWEEN ?2 AND ?3 GROUP BY t ORDER BY t`,
+        );
+  const res = ids.length
+    ? await env.DB.batch<{ t: number; c: number | null; s: number | null; h: number | null }>(
+        ids.map(({ id }) => (step === 0 ? q.bind(id, from, to) : q.bind(id, from, to, step))),
+      )
+    : [];
+  const data: Record<string, [number, number | null, number | null, number | null][]> = {};
+  ids.forEach(({ id }, i) => (data[id] = res[i].results.map((r) => [r.t, r.c, r.s, r.h])));
+  return json({ from, to, step, data });
+}
+
+// ---------- weather ----------
+
+async function pollWeather(env: Env): Promise<void> {
+  const u = new URL(env.OPEN_METEO_URL || "https://api.open-meteo.com/v1/forecast");
+  u.searchParams.set("latitude", env.LATITUDE);
+  u.searchParams.set("longitude", env.LONGITUDE);
+  u.searchParams.set("current", "temperature_2m");
+  u.searchParams.set("timeformat", "unixtime");
+  const r = await fetch(u, { headers: { "User-Agent": "thermo-logger" } });
+  if (!r.ok) throw new Error(`open-meteo: HTTP ${r.status}: ${await r.text()}`);
+  const body = (await r.json()) as { current?: { time?: number; temperature_2m?: number } };
+  const t = body.current?.time, temp = body.current?.temperature_2m;
+  if (typeof t !== "number" || typeof temp !== "number") throw new Error(`open-meteo: unexpected body ${JSON.stringify(body)}`);
+  await env.DB.prepare("INSERT OR IGNORE INTO reading (sensor_id, ts, current) VALUES (?1, ?2, ?3)")
+    .bind(WEATHER_ID, t, temp)
+    .run();
+}

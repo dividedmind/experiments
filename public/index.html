@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Temperatures</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-1: #ffffff;
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --grid: #e6e6e6;
+    --outside: #8a8a8a;
+    --series: #257de0 #f47230 #00b894 #f2a600 #ee7fac #008a17 #6a4ce2 #ec4647;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-1: #191919;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --grid: #2e2e2e;
+      --outside: #8f8f8f;
+      --series: #338ced #e76624 #00a888 #d28e05 #e24d8b #0aac23 #9887ef #eb6263;
+    }
+  }
+  html, body { margin: 0; height: 100%; background: var(--surface-1); color: var(--text-primary);
+               font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; padding: 0.75rem 1rem 0; }
+  h1 { font-size: 1rem; font-weight: 600; margin: 0 auto 0 0; }
+  header button { font: inherit; font-size: 0.85rem; color: var(--text-primary); background: none;
+                  border: 1px solid var(--grid); border-radius: 6px; padding: 0.15rem 0.6rem; cursor: pointer; }
+  header button:hover { border-color: var(--text-secondary); }
+  #status { color: var(--text-secondary); font-size: 0.85rem; min-width: 8rem; text-align: right; }
+  #chart { flex: 1; min-height: 320px; }
+  #empty { margin: 2rem 1rem; color: var(--text-secondary); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Temperatures</h1>
+  <button data-span="21600">6 h</button>
+  <button data-span="86400">1 d</button>
+  <button data-span="604800">1 w</button>
+  <button data-span="2592000">30 d</button>
+  <button data-span="31536000">1 y</button>
+  <button data-span="all">all</button>
+  <span id="status"></span>
+</header>
+<div id="chart"></div>
+<script src="https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "thermo",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "public" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "thermo",
+      // fill in after `wrangler d1 create thermo`
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    // outside temperature location
+    "LATITUDE": "52.2297",
+    "LONGITUDE": "21.0122",
+    // a thermostat line breaks when readings are further apart than this (seconds)
+    "GAP_SECONDS": "1200"
+  }
+  // secret: PUSH_TOKEN  (`wrangler secret put PUSH_TOKEN`; locally in .dev.vars)
+}
