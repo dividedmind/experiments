@@ -8,6 +8,9 @@ const el = document.getElementById("chart");
 const statusEl = document.getElementById("status");
 let chart, meta, thermostats, loaded = null, reqSeq = 0;
 const lines = {}; // sensor id -> { data: [[t,c,s,h]...], step }
+const OVERVIEW_ID = "outside"; // sensor drawn as the sparkline in the pan slider
+const OVERVIEW_BUCKETS = 400;
+const overview = { data: [], step: 0 };
 
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -70,7 +73,12 @@ function buildOption() {
     axisLabel: { color: th.text2 },
     splitLine: { lineStyle: { color: th.grid } },
   };
-  const series = [];
+  const series = [{
+    // hidden; only feeds the slider's sparkline (data shadow), which uses the first series
+    id: "overview", type: "line", xAxisIndex: 0, yAxisIndex: 0, silent: true, showSymbol: false,
+    lineStyle: { opacity: 0 }, itemStyle: { opacity: 0 }, emphasis: { disabled: true }, z: 0,
+    data: lineData(overview.data, 1, gapFor(overviewSensor(), overview.step)),
+  }];
   for (const s of meta.sensors) {
     const color = th.colors[s.id];
     series.push({
@@ -136,7 +144,15 @@ function buildOption() {
       { type: "inside", xAxisIndex: [0, 1], filterMode: "none" },
       {
         type: "slider", xAxisIndex: [0, 1], filterMode: "none", bottom: 12, height: 22,
-        textStyle: { color: th.text2 }, borderColor: th.grid, showDataShadow: false,
+        textStyle: { color: th.text2 }, borderColor: th.grid, showDataShadow: true,
+        dataBackground: {
+          lineStyle: { color: th.text2, opacity: 0.6, width: 1 },
+          areaStyle: { color: th.text2, opacity: 0.12 },
+        },
+        selectedDataBackground: {
+          lineStyle: { color: th.text, opacity: 0.8, width: 1 },
+          areaStyle: { color: th.text2, opacity: 0.2 },
+        },
         labelFormatter: (v) => echarts.time.format(v, "{yyyy}-{MM}-{dd} {HH}:{mm}", false),
       },
     ],
@@ -233,6 +249,49 @@ function visible() {
   return [(min + ((max - min) * dz.start) / 100) / 1000, (min + ((max - min) * dz.end) / 100) / 1000];
 }
 
+const overviewSensor = () => meta.sensors.find((s) => s.id === OVERVIEW_ID) || { gap: 3600 };
+
+async function fetchSeries(from, to, step, ids) {
+  const q = new URLSearchParams({ from: Math.floor(from), to: Math.ceil(to), step });
+  if (ids) q.set("ids", ids.join(","));
+  const r = await fetch(`/api/series?${q}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+// replace everything from `fromT` on with `rows`
+const mergeTail = (old, rows, fromT) => old.filter((r) => r[0] < fromT).concat(rows);
+
+async function loadOverview(tailOnly = false) {
+  const now = Date.now() / 1000;
+  if (!tailOnly) {
+    const span = now - meta.extent[0];
+    overview.step = meta.steps.find((st) => st >= 900 && span / st <= OVERVIEW_BUCKETS) ?? meta.steps[meta.steps.length - 1];
+    overview.data = [];
+  }
+  const last = overview.data[overview.data.length - 1];
+  const from = last ? last[0] : meta.extent[0] - overview.step;
+  const body = await fetchSeries(from, now, overview.step, [OVERVIEW_ID]);
+  overview.data = mergeTail(overview.data, body.data[OVERVIEW_ID] || [], from);
+  chart.setOption({ series: [{ id: "overview", data: lineData(overview.data, 1, gapFor(overviewSensor(), overview.step)) }] });
+}
+
+// append readings newer than what's loaded (cheap on D1 reads, unlike reloading the window)
+async function loadTail() {
+  if (!loaded) return;
+  const now = Date.now() / 1000;
+  // pushes are stamped with arrival time, so nothing new lands before the newest loaded reading
+  const lastTs = Math.max(loaded.from, ...meta.sensors.map((s) => lines[s.id]?.data.at(-1)?.[0] ?? 0));
+  const from = Math.max(loaded.from, lastTs - Math.max(loaded.step, 600));
+  const body = await fetchSeries(from, now, loaded.step);
+  for (const [id, data] of Object.entries(body.data)) {
+    const L = (lines[id] ||= { data: [], step: loaded.step });
+    L.data = mergeTail(L.data, data, from);
+  }
+  loaded.to = Math.max(loaded.to, Math.ceil(now));
+  applyData();
+}
+
 function pickStep(span) {
   if (span <= RAW_MAX_SPAN) return 0;
   return meta.steps.find((st) => st > 0 && span / st <= MAX_BUCKETS) ?? meta.steps[meta.steps.length - 1];
@@ -248,9 +307,7 @@ async function load(force = false) {
   const seq = ++reqSeq;
   statusEl.textContent = "loading…";
   try {
-    const r = await fetch(`/api/series?from=${from}&to=${to}&step=${step}`);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const body = await r.json();
+    const body = await fetchSeries(from, to, step);
     if (seq !== reqSeq) return;
     for (const [id, data] of Object.entries(body.data)) lines[id] = { data, step: body.step };
     loaded = { from, to, step };
@@ -294,7 +351,7 @@ async function init() {
   zoomTo(2 * 86400);
   chart.on("datazoom", onZoom);
   chart.on("legendselectchanged", fitY);
-  await load(true);
+  await Promise.all([load(true), loadOverview()]);
 }
 
 // keep following new data; if the view ends at "now", slide it along
@@ -317,7 +374,7 @@ setInterval(async () => {
     start: ((s - oldMin) / (newMax - oldMin)) * 100,
     end: ((e - oldMin) / (newMax - oldMin)) * 100,
   });
-  await load(true);
+  await Promise.all([loadTail(), loadOverview(true)]).catch((err) => (statusEl.textContent = `refresh failed: ${err.message}`));
 }, 5 * 60 * 1000);
 
 document.querySelectorAll("header button").forEach((b) =>

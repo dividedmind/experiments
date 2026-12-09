@@ -143,7 +143,12 @@ async function series(url: URL, env: Env): Promise<Response> {
   if (step === 0 && to - from > MAX_RAW_RANGE) return json({ error: "range too long for raw data" }, 400);
   if (step > 0 && (to - from) / step > 5000) return json({ error: "too many buckets" }, 400);
 
-  const { results: ids } = await env.DB.prepare("SELECT id FROM sensor").all<{ id: string }>();
+  let { results: ids } = await env.DB.prepare("SELECT id FROM sensor").all<{ id: string }>();
+  const only = url.searchParams.get("ids");
+  if (only) {
+    const want = new Set(only.split(","));
+    ids = ids.filter(({ id }) => want.has(id));
+  }
   // queries are per sensor so they use the (sensor_id, ts) primary key
   const q =
     step === 0

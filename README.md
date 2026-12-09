@@ -33,7 +33,7 @@ Push about every 5 minutes. A thermostat's line breaks when readings are more th
 ## Reading
 
 - `GET /api/sensors`: sensors, the overall time extent and the allowed bucket steps.
-- `GET /api/series?from=<unix>&to=<unix>&step=<s>`: per sensor `[[ts, current, set, heating], …]`.
+- `GET /api/series?from=<unix>&to=<unix>&step=<s>[&ids=a,b]`: per sensor `[[ts, current, set, heating], …]`.
   `step=0` returns raw readings (range at most 14 days). Otherwise it returns averages per bucket, where `heating` is the share of readings with heating on.
 
 Each query reads per sensor through the `(sensor_id, ts)` primary key, so D1 counts only the rows in the requested range.
