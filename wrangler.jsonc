@@ -7,18 +7,16 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "thermo",
-      // fill in after `wrangler d1 create thermo`
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      // no database_id: `wrangler deploy` creates the database on first deploy and reuses it after
+      "database_name": "thermo"
     }
   ],
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
-    // outside temperature location
-    "LATITUDE": "52.2297",
-    "LONGITUDE": "21.0122",
     // a thermostat line breaks when readings are further apart than this (seconds)
     "GAP_SECONDS": "1200"
   }
-  // secret: PUSH_TOKEN  (`wrangler secret put PUSH_TOKEN`; locally in .dev.vars)
+  // secrets (`wrangler secret put NAME`; locally in .dev.vars):
+  //   PUSH_TOKEN           bearer token for POST /api/readings
+  //   LATITUDE, LONGITUDE  location for the outside temperature (kept out of the repo)
 }

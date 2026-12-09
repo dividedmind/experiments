@@ -50,17 +50,19 @@ npx wrangler d1 execute thermo --remote --command \
 ```sh
 npm install
 npx wrangler login
-npx wrangler d1 create thermo          # copy database_id into wrangler.jsonc
+npm run deploy                         # first deploy also creates the D1 database "thermo"
 npm run migrate:remote
 npx wrangler secret put PUSH_TOKEN     # e.g. `openssl rand -hex 32`
-# set LATITUDE / LONGITUDE in wrangler.jsonc
-npm run deploy
+npx wrangler secret put LATITUDE       # outside-temperature location, kept out of the repo
+npx wrangler secret put LONGITUDE
 ```
+
+`wrangler.jsonc` has no `database_id`. Wrangler finds the database by name, and deploys reuse the one bound to the Worker.
 
 ## Local development
 
 ```sh
-echo 'PUSH_TOKEN=devtoken' > .dev.vars
+printf 'PUSH_TOKEN=devtoken\nLATITUDE=52.23\nLONGITUDE=21.01\n' > .dev.vars
 npm run migrate:local
 npx wrangler dev --test-scheduled
 curl 'localhost:8787/__scheduled?cron=*/15+*+*+*+*'   # trigger a weather poll
@@ -79,3 +81,7 @@ Missed polls (or other variables) can be fetched later from Open-Meteo's
 historical-forecast API (`historical-forecast-api.open-meteo.com/v1/forecast` with
 `start_date`, `end_date`, `minutely_15=temperature_2m` or `hourly=…`, `timeformat=unixtime`)
 and inserted as `INSERT OR IGNORE INTO reading (sensor_id, ts, current) VALUES ('outside', …)`.
+
+## License
+
+[Unlicense](LICENSE) (public domain).

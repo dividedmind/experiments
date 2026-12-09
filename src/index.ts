@@ -174,6 +174,7 @@ async function series(url: URL, env: Env): Promise<Response> {
 // ---------- weather ----------
 
 async function pollWeather(env: Env): Promise<void> {
+  if (!env.LATITUDE || !env.LONGITUDE) throw new Error("LATITUDE and LONGITUDE secrets are not set");
   const u = new URL(env.OPEN_METEO_URL || "https://api.open-meteo.com/v1/forecast");
   u.searchParams.set("latitude", env.LATITUDE);
   u.searchParams.set("longitude", env.LONGITUDE);
